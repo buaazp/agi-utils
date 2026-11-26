@@ -594,10 +594,12 @@ async function quitAntigravityGracefully() {
 async function relaunchAntigravity(appInfo, opts = {}) {
   const withCdp = Boolean(opts.withCdp);
   logInfo(`正在重新启动 Antigravity 客户端${withCdp ? '（启用 CDP 调试端口）' : ''}...`);
+  const launchEnv = { ...process.env };
+  delete launchEnv.ELECTRON_RUN_AS_NODE;
   if (process.platform === 'darwin') {
     const openArgs = ['-a', appInfo.bundleDir];
     if (withCdp) openArgs.push('--args', '--remote-debugging-port=0');
-    runCmd('open', openArgs, { allowError: true });
+    runCmd('open', openArgs, { env: launchEnv, allowError: true });
   } else if (process.platform === 'win32') {
     if (!fs.existsSync(appInfo.appExe)) {
       logWarn(`未找到启动可执行文件: ${appInfo.appExe}`);
@@ -605,6 +607,7 @@ async function relaunchAntigravity(appInfo, opts = {}) {
     }
     const exeArgs = withCdp ? ['--remote-debugging-port=0'] : [];
     const child = childProcess.spawn(appInfo.appExe, exeArgs, {
+      env: launchEnv,
       detached: true,
       stdio: 'ignore',
       windowsHide: false
@@ -1900,16 +1903,23 @@ function signLanguageServerBinary(lsPath) {
 }
 
 function alignAsarHashAndKitState(appInfo, options = {}) {
-  const stateFile = path.join(os.homedir(), '.gemini', 'agy-kit', 'install-state.json');
+  const stateFile = options.stateFile || path.join(os.homedir(), '.gemini', 'agy-kit', 'install-state.json');
   const asarHeaderHash = getAsarHeaderHash(appInfo.asarPath);
 
-  const readPlistHash = () => {
+  const readPlistHash = options.readPlistHash || (() => {
     const r = runCmd('/usr/libexec/PlistBuddy', [
       '-c', 'Print :ElectronAsarIntegrity:Resources/app.asar:hash', appInfo.infoPlist
     ], { allowError: true });
     if (r.status !== 0) throw new Error(`读取 Info.plist hash 失败: ${r.stderr || r.stdout}`);
     return (r.stdout || '').trim();
-  };
+  });
+
+  const writePlistHash = options.writePlistHash || (hash => {
+    const w = runCmd('/usr/libexec/PlistBuddy', [
+      '-c', `Set :ElectronAsarIntegrity:Resources/app.asar:hash ${hash}`, appInfo.infoPlist
+    ], { allowError: true });
+    if (w.status !== 0) throw new Error(`写入 Info.plist hash 失败: ${w.stderr || w.stdout}`);
+  });
 
   const prevPlistHash = readPlistHash();
   let changedPlist = false;
@@ -1921,10 +1931,7 @@ function alignAsarHashAndKitState(appInfo, options = {}) {
       fs.copyFileSync(appInfo.infoPlist, origBak);
       fs.chmodSync(origBak, 0o600);
     }
-    const w = runCmd('/usr/libexec/PlistBuddy', [
-      '-c', `Set :ElectronAsarIntegrity:Resources/app.asar:hash ${asarHeaderHash}`, appInfo.infoPlist
-    ], { allowError: true });
-    if (w.status !== 0) throw new Error(`写入 Info.plist hash 失败: ${w.stderr || w.stdout}`);
+    writePlistHash(asarHeaderHash);
     changedPlist = true;
   }
 
@@ -1976,6 +1983,72 @@ function alignAsarHashAndKitState(appInfo, options = {}) {
   return { changedPlist, prevPlistHash, asarHeaderHash, plistAsarHash: newPlistHash, hookPresent, stateAction };
 }
 
+function hasGatekeeperXattrs(bundleDir) {
+  if (!bundleDir || !fs.existsSync(bundleDir)) return false;
+  const r = runCmd('/usr/bin/xattr', ['-lr', bundleDir], { allowError: true, timeout: 15000 });
+  const out = `${r.stdout || ''}\n${r.stderr || ''}`;
+  return /com\.apple\.(quarantine|provenance|macl)\b/.test(out);
+}
+
+function hasQuarantineXattr(bundleDir) {
+  if (!bundleDir || !fs.existsSync(bundleDir)) return false;
+  const r = runCmd('/usr/bin/xattr', ['-lr', bundleDir], { allowError: true, timeout: 15000 });
+  const out = `${r.stdout || ''}\n${r.stderr || ''}`;
+  return /com\.apple\.quarantine\b/.test(out);
+}
+
+function sanitizeMacBundleForAdhocSign(bundleDir, options = {}) {
+  if (!bundleDir || !fs.existsSync(bundleDir)) {
+    return { removedTicket: false, strippedXattrs: false };
+  }
+  const ticketPath = path.join(bundleDir, 'Contents', 'CodeResources');
+  let removedTicket = false;
+  if (fs.existsSync(ticketPath)) {
+    fs.rmSync(ticketPath, { force: true });
+    removedTicket = true;
+  }
+
+  let strippedXattrs = false;
+  const shouldCheckXattrs = options.forceStrip
+    ? (typeof options.hasXattrs === 'boolean' ? options.hasXattrs : hasGatekeeperXattrs(bundleDir))
+    : (typeof options.hasQuarantine === 'boolean' ? options.hasQuarantine : hasQuarantineXattr(bundleDir));
+  if (shouldCheckXattrs) {
+    if (typeof options.stripWithDitto === 'function') {
+      options.stripWithDitto(bundleDir);
+      strippedXattrs = true;
+    } else {
+      // macOS 15+ 上 com.apple.provenance / com.apple.macl + ad-hoc 签名会触发
+      // Gatekeeper "已损坏，无法打开" (evaluateScanResult=3)；通过 ditto --noextattr
+      // 重建无扩展属性副本并原子替换，同时清除旧路径上的 macl/provenance 标记。
+      const parentDir = path.dirname(bundleDir);
+      const baseName = path.basename(bundleDir);
+      const stamp = `${process.pid}-${Date.now()}`;
+      const stagedBundle = path.join(parentDir, `.${baseName}.clean-${stamp}.app`);
+      const backupBundle = path.join(parentDir, `.${baseName}.prev-${stamp}.app`);
+      try {
+        const dRes = runCmd('/usr/bin/ditto', ['--noextattr', bundleDir, stagedBundle], { allowError: true, timeout: 120000 });
+        if (dRes.status !== 0) {
+          throw new Error(`ditto --noextattr 失败: ${dRes.stderr || dRes.stdout}`);
+        }
+        fs.renameSync(bundleDir, backupBundle);
+        try {
+          fs.renameSync(stagedBundle, bundleDir);
+        } catch (swapErr) {
+          if (!fs.existsSync(bundleDir) && fs.existsSync(backupBundle)) {
+            try { fs.renameSync(backupBundle, bundleDir); } catch {}
+          }
+          throw swapErr;
+        }
+        fs.rmSync(backupBundle, { recursive: true, force: true });
+        strippedXattrs = true;
+      } finally {
+        fs.rmSync(stagedBundle, { recursive: true, force: true });
+      }
+    }
+  }
+  return { removedTicket, strippedXattrs };
+}
+
 function finalizeMacBundle(appInfo, { bundleModified = false, lsModified = false, needResign = false } = {}) {
   let lsSigned = false;
   if (lsModified && appInfo.languageServerPath && fs.existsSync(appInfo.languageServerPath)) {
@@ -1994,8 +2067,17 @@ function finalizeMacBundle(appInfo, { bundleModified = false, lsModified = false
     logInfo('已归档旧版 agy-kit 安装状态，准备重新注入当前 app.asar');
   }
 
+  const willResign = Boolean(bundleModified || lsModified || aligned.changedPlist || needResign);
+  const sanitized = sanitizeMacBundleForAdhocSign(appInfo.bundleDir, { forceStrip: willResign });
+  if (sanitized.removedTicket) {
+    logInfo('已移除与 ad-hoc 签名冲突的旧公证票据 (Contents/CodeResources)');
+  }
+  if (sanitized.strippedXattrs) {
+    logInfo('已清除应用包扩展属性 (quarantine / provenance / macl) 以避免 macOS Gatekeeper 误报损坏');
+  }
+
   let appSigned = false;
-  if (bundleModified || lsModified || aligned.changedPlist || needResign) {
+  if (willResign || sanitized.removedTicket || sanitized.strippedXattrs) {
     logInfo(`正在执行 macOS 统一重签名 (${appInfo.bundleDir})...`);
     const signRes = runCmd('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', appInfo.bundleDir], {
       stdio: 'inherit',
@@ -2004,7 +2086,7 @@ function finalizeMacBundle(appInfo, { bundleModified = false, lsModified = false
     if (signRes.status !== 0) throw new Error('codesign 重签名失败');
     appSigned = true;
   }
-  return { aligned, lsSigned, appSigned };
+  return { aligned, lsSigned, sanitized, appSigned };
 }
 
 function runPluginCli(dir, subcommand, extraArgs = []) {
@@ -2593,8 +2675,25 @@ async function main() {
   } else if (needKitInstall) {
     logWarn(`检测到需要安装/更新 agy-kit：${kitReasons.join('；')}`);
     if (opts.dryRun) {
+      if (platform === 'darwin') {
+        logInfo('[dry-run]   预先对齐 Info.plist hash 并按需归档/同步 agy-kit 状态');
+      }
       logInfo(`[dry-run]   node "${path.join(kitDir, 'cli.js')}" install`);
     } else {
+      if (platform === 'darwin') {
+        // 前置 ASAR 插件 (cv/tt) 改写 app.asar 后尚未执行 finalize-mac，
+        // 必须在调用 agy-kit cli.js install 前对齐 Info.plist hash 并归档失效的旧版安装状态，
+        // 否则 agy-kit 完整性校验会误报“安装后的客户端文件已变化且完整性校验未通过”。
+        const preAlign = alignAsarHashAndKitState(appInfo);
+        if (preAlign.changedPlist) {
+          logInfo(`已预先对齐 Info.plist 中的 app.asar hash: ${preAlign.asarHeaderHash}`);
+        }
+        if (preAlign.stateAction === 'archived-stale') {
+          logInfo('已归档旧版 agy-kit 安装状态，准备重新注入当前 app.asar');
+        } else if (preAlign.stateAction === 'synced') {
+          logInfo('已同步 agy-kit 状态文件中的 app.asar / Info.plist / language_server 摘要');
+        }
+      }
       const kitRes = runCmd(process.execPath, [path.join(kitDir, 'cli.js'), 'install'], {
         cwd: kitDir,
         allowError: true,
@@ -2804,6 +2903,7 @@ module.exports = {
   buildCvEnhanceArgs,
   evaluateBinaryPatchNeed,
   alignAsarHashAndKitState,
+  sanitizeMacBundleForAdhocSign,
   finalizeMacBundle,
   parseArgs
 };

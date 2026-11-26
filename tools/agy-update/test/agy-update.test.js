@@ -174,3 +174,140 @@ test('initPluginsConfigTemplate & loadPluginsConfig round-trip cleanly', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function buildMinimalAsar(filesMap) {
+  const entries = Object.entries(filesMap);
+  const tree = { files: {} };
+  const chunks = [];
+  let offset = 0;
+  for (const [relPath, content] of entries) {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const parts = relPath.split('/');
+    let cur = tree;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur.files[parts[i]] ||= { files: {} };
+      cur = cur.files[parts[i]];
+    }
+    cur.files[parts[parts.length - 1]] = { size: buf.length, offset: String(offset) };
+    chunks.push(buf);
+    offset += buf.length;
+  }
+  const jsonBuf = Buffer.from(JSON.stringify(tree), 'utf8');
+  const padding = (4 - (jsonBuf.length % 4)) % 4;
+  const headerBuf = Buffer.concat([jsonBuf, Buffer.alloc(padding)]);
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(4, 0);
+  prefix.writeUInt32LE(8 + headerBuf.length, 4);
+  prefix.writeUInt32LE(4 + headerBuf.length, 8);
+  prefix.writeUInt32LE(jsonBuf.length, 12);
+  return Buffer.concat([prefix, headerBuf, ...chunks]);
+}
+
+test('alignAsarHashAndKitState aligns plist hash and archives stale agy-kit state when hook is absent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-update-align-'));
+  try {
+    const asarPath = path.join(tmpDir, 'app.asar');
+    const infoPlist = path.join(tmpDir, 'Info.plist');
+    const payloadDest = path.join(tmpDir, 'agy-kit-payload.js');
+    const stateFile = path.join(tmpDir, 'state', 'install-state.json');
+
+    fs.writeFileSync(asarPath, buildMinimalAsar({ 'dist/main.js': 'console.log("clean");' }));
+    fs.writeFileSync(infoPlist, '<plist>old</plist>');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({ status: 'installed', installedHeaderHash: 'old-hash' }));
+
+    let plistHash = 'stale-official-hash';
+    const res = agyUpdate.alignAsarHashAndKitState(
+      { asarPath, infoPlist, payloadDest, languageServerPath: null },
+      {
+        stateFile,
+        readPlistHash: () => plistHash,
+        writePlistHash: h => { plistHash = h; }
+      }
+    );
+
+    assert.equal(res.changedPlist, true);
+    assert.equal(res.hookPresent, false);
+    assert.equal(res.stateAction, 'archived-stale');
+    assert.equal(res.plistAsarHash, res.asarHeaderHash);
+    assert.equal(fs.existsSync(stateFile), false);
+    assert.equal(fs.existsSync(path.join(path.dirname(stateFile), 'Info.plist.orig.bak')), true);
+    const archivedFiles = fs.readdirSync(path.dirname(stateFile)).filter(n => n.startsWith('install-state.json.pre-reinstall.'));
+    assert.equal(archivedFiles.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('alignAsarHashAndKitState syncs agy-kit state when startup hook is present', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-update-sync-'));
+  try {
+    const asarPath = path.join(tmpDir, 'app.asar');
+    const infoPlist = path.join(tmpDir, 'Info.plist');
+    const payloadDest = path.join(tmpDir, 'agy-kit-payload.js');
+    const stateFile = path.join(tmpDir, 'state', 'install-state.json');
+
+    fs.writeFileSync(asarPath, buildMinimalAsar({ 'dist/main.js': '/* AGY_KIT_STARTUP_HOOK_V8 */\nconsole.log("hooked");' }));
+    fs.writeFileSync(infoPlist, '<plist>current</plist>');
+    fs.writeFileSync(payloadDest, 'payload-content');
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({
+      status: 'installed',
+      installedHeaderHash: 'outdated-header',
+      installedPlistSha256: 'outdated-plist',
+      installedPayloadSha256: 'outdated-payload'
+    }));
+
+    let plistHash = 'outdated-plist-hash';
+    const res = agyUpdate.alignAsarHashAndKitState(
+      { asarPath, infoPlist, payloadDest, languageServerPath: null },
+      {
+        stateFile,
+        readPlistHash: () => plistHash,
+        writePlistHash: h => { plistHash = h; }
+      }
+    );
+
+    assert.equal(res.changedPlist, true);
+    assert.equal(res.hookPresent, true);
+    assert.equal(res.stateAction, 'synced');
+    const updated = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(updated.installedHeaderHash, res.asarHeaderHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizeMacBundleForAdhocSign removes stale notarization ticket and strips xattrs when present', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-update-sanitize-'));
+  try {
+    const bundleDir = path.join(tmpDir, 'Antigravity.app');
+    const contentsDir = path.join(bundleDir, 'Contents');
+    fs.mkdirSync(contentsDir, { recursive: true });
+    const ticketPath = path.join(contentsDir, 'CodeResources');
+    fs.writeFileSync(ticketPath, 'stale-notarization-ticket');
+
+    let strippedTarget = null;
+    const res = agyUpdate.sanitizeMacBundleForAdhocSign(bundleDir, {
+      forceStrip: true,
+      hasXattrs: true,
+      stripWithDitto: dir => {
+        strippedTarget = dir;
+      }
+    });
+
+    assert.equal(res.removedTicket, true);
+    assert.equal(res.strippedXattrs, true);
+    assert.equal(fs.existsSync(ticketPath), false);
+    assert.equal(strippedTarget, bundleDir);
+
+    const resClean = agyUpdate.sanitizeMacBundleForAdhocSign(bundleDir, {
+      forceStrip: false,
+      hasQuarantine: false
+    });
+    assert.equal(resClean.removedTicket, false);
+    assert.equal(resClean.strippedXattrs, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
