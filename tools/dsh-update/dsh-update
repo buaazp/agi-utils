@@ -1,0 +1,835 @@
+#!/usr/bin/env bash
+# dsh-update — check and update DSH Desktop, dsh CLI, and all plugins in one pass.
+#
+# Solves the three things that make in-app plugin updates fail:
+#   1. Release age. pnpm 11 refuses packages published <24h ago; the newest
+#      build of anything is usually inside that window.
+#   2. "plugin is in use". While the app runs, the host refuses to swap a
+#      bundle that has live fibers (ERG bundle-in-use). Nothing can be replaced.
+#   3. Self-update. The market cannot remove itself mid-request (#900) and the
+#      desktop host hard-codes allowRestart:false for it (#909).
+#
+# Checks DSH Desktop, dsh CLI, and all installed plugins first, then quits the
+# app once, applies every update, cleans older backups (keeping only the one
+# pre-run backup for this update), and relaunches the app once at the end.
+#
+# Usage:
+#   dsh-update                    # check & update desktop, dsh, and plugins, then restart
+#   dsh-update clean              # manually remove all backup files under ~/.dsh/backups
+#   dsh-update --dry-run          # show what would change, touch nothing
+#   dsh-update --no-restart       # leave the app closed when done
+#   dsh-update --keep-running     # do not quit the app (market only; skips desktop)
+#   dsh-update --only a b c       # limit plugin updates to these package names
+#   dsh-update --major            # allow major-version jumps too
+#   dsh-update --rollback         # restore the last run's backup
+#
+# Exit: 0 ok, 1 failure (restored to the pre-run state).
+
+set -euo pipefail
+
+readonly APP="/Applications/DeepSeek Harness.app"
+readonly APP_NAME="DeepSeek Harness"
+readonly BUNDLE_REL="Contents/Resources/runtime/primary-runtime"
+readonly PNPM_REL="$BUNDLE_REL/dependencies/pnpm/bin/pnpm.mjs"
+readonly NODE_REL="$BUNDLE_REL/dependencies/node/bin/node"
+readonly RUNTIME_JSON_REL="$BUNDLE_REL/runtime.json"
+readonly APP_UPDATE_YML_REL="Contents/Resources/app-update.yml"
+readonly APP_INFO_PLIST_REL="Contents/Info.plist"
+readonly BUNDLED_DSH_REL="Contents/Resources/runtime/cli/bin/dsh"
+readonly PROFILE_DIR_DEFAULT="$HOME/.dsh/profiles/desktop"
+readonly BACKUP_ROOT="$HOME/.dsh/backups"
+
+# ── output helpers ─────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_CYN=$'\033[36m'
+  C_DIM=$'\033[2m'; C_BLD=$'\033[1m'; C_RST=$'\033[0m'
+else
+  C_RED=''; C_GRN=''; C_YEL=''; C_CYN=''; C_DIM=''; C_BLD=''; C_RST=''
+fi
+die()  { printf '%s✗ %s%s\n' "$C_RED" "$*" "$C_RST" >&2; exit 1; }
+info() { printf '%s·%s %s\n' "$C_CYN" "$C_RST" "$*"; }
+ok()   { printf '%s✓%s %s\n' "$C_GRN" "$C_RST" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_YEL" "$C_RST" "$*"; }
+step() { printf '\n%s%s▸ %s%s\n' "$C_BLD" "$C_CYN" "$*" "$C_RST"; }
+
+# ── arguments ──────────────────────────────────────────────────────────────
+DRY_RUN=0; QUIT_APP=1; RELAUNCH=1; ALLOW_MAJOR=0; ROLLBACK=0; CLEAN=0
+ONLY=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    clean)          CLEAN=1 ;;
+    --dry-run)      DRY_RUN=1 ;;
+    --no-restart)   RELAUNCH=0 ;;
+    --keep-running) QUIT_APP=0 ;;
+    --major)        ALLOW_MAJOR=1 ;;
+    --rollback)     ROLLBACK=1 ;;
+    --only)         shift; while [[ $# -gt 0 && "$1" != --* ]]; do ONLY+=("$1"); shift; done; continue ;;
+    -h|--help)      sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)              die "unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+
+# ── clean subcommand ───────────────────────────────────────────────────────
+if [[ "$CLEAN" == 1 ]]; then
+  step "cleaning backups under $BACKUP_ROOT"
+  if [[ ! -d "$BACKUP_ROOT" ]]; then
+    info "no backup directory at $BACKUP_ROOT"
+    exit 0
+  fi
+  entries=()
+  while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+  done < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    ok "no backups to clean"
+    exit 0
+  fi
+  total_size="$(du -sh "$BACKUP_ROOT" 2>/dev/null | awk '{print $1}' || true)"
+  for entry in "${entries[@]}"; do
+    if [[ "$DRY_RUN" == 1 ]]; then
+      printf '  %s–%s would remove %s\n' "$C_DIM" "$C_RST" "$(basename "$entry")"
+    else
+      rm -rf "$entry"
+      printf '  %s✓%s removed %s\n' "$C_GRN" "$C_RST" "$(basename "$entry")"
+    fi
+  done
+  if [[ "$DRY_RUN" == 1 ]]; then
+    step "dry run — ${#entries[@]} backup(s) (${total_size:-unknown}) would be removed"
+  else
+    ok "cleaned ${#entries[@]} backup(s) (${total_size:-unknown} freed)"
+  fi
+  exit 0
+fi
+
+# ── toolchain: always the app's own node and pnpm ──────────────────────────
+readonly PROFILE_DIR="${DSH_PROFILE_DIR:-$PROFILE_DIR_DEFAULT}"
+[[ -f "$PROFILE_DIR/package.json" ]] || die "no profile at $PROFILE_DIR (set DSH_PROFILE_DIR)"
+
+NODE="$APP/$NODE_REL"
+PNPM="$APP/$PNPM_REL"
+[[ -x "$NODE" ]] || die "cannot find the app's node at $NODE"
+[[ -f "$PNPM" ]] || die "cannot find the app's pnpm at $PNPM"
+
+pnpm_run() { "$NODE" "$PNPM" "$@"; }
+
+quit_app() {
+  step "quitting DSH Desktop"
+  osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do
+    pgrep -f "MacOS/$APP_NAME" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  if pgrep -f "MacOS/$APP_NAME" >/dev/null 2>&1; then
+    warn "still running after 30s — forcing quit"
+    pkill -f "MacOS/$APP_NAME" >/dev/null 2>&1 || true
+    sleep 2
+    pgrep -f "MacOS/$APP_NAME" >/dev/null 2>&1 && return 1
+  fi
+  ok "app closed"
+  return 0
+}
+
+cd "$PROFILE_DIR"
+
+# ── rollback mode ──────────────────────────────────────────────────────────
+if [[ "$ROLLBACK" == 1 ]]; then
+  latest_backup="$(ls -dt "$BACKUP_ROOT"/dsh-update-* "$BACKUP_ROOT"/plugin-update-* 2>/dev/null | head -1 || true)"
+  [[ -n "$latest_backup" ]] || die "no backup found under $BACKUP_ROOT"
+  step "rolling back to $latest_backup"
+
+  APP_RUNNING=0
+  pgrep -f "MacOS/$APP_NAME" >/dev/null 2>&1 && APP_RUNNING=1
+  if [[ "$APP_RUNNING" == 1 && "$QUIT_APP" == 1 ]]; then
+    quit_app || die "could not stop DSH Desktop"
+  fi
+
+  if [[ -d "$latest_backup/$APP_NAME.app" ]]; then
+    info "restoring $APP_NAME.app"
+    rm -rf "$APP"
+    ditto "$latest_backup/$APP_NAME.app" "$APP"
+    NODE="$APP/$NODE_REL"
+    PNPM="$APP/$PNPM_REL"
+    ok "restored $APP_NAME.app"
+  fi
+
+  if [[ -f "$latest_backup/dsh-version.txt" ]]; then
+    old_dsh_ver="$(cat "$latest_backup/dsh-version.txt")"
+    if [[ -n "$old_dsh_ver" ]] && command -v npm >/dev/null 2>&1; then
+      info "restoring @deepseek-ai/dsh@$old_dsh_ver"
+      npm install -g "@deepseek-ai/dsh@$old_dsh_ver" >/dev/null 2>&1 \
+        && ok "restored @deepseek-ai/dsh@$old_dsh_ver" \
+        || warn "could not restore @deepseek-ai/dsh@$old_dsh_ver"
+    fi
+  fi
+
+  for f in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
+    [[ -f "$latest_backup/$f" ]] && cp "$latest_backup/$f" "$PROFILE_DIR/$f"
+  done
+  if ! ( cd "$PROFILE_DIR" && pnpm_run install --frozen-lockfile >/dev/null 2>&1 ); then
+    ( cd "$PROFILE_DIR" && pnpm_run install --config.minimumReleaseAge=0 >/dev/null 2>&1 ) \
+      || die "restored the manifests but pnpm could not reconcile node_modules"
+  fi
+  ok "restored package.json, lockfile, workspace policy and node_modules"
+  ok "from $(basename "$latest_backup")"
+  if [[ "$APP_RUNNING" == 1 && "$RELAUNCH" == 1 ]]; then
+    step "relaunching DSH Desktop"
+    open -a "$APP_NAME"
+    ok "done"
+  else
+    info "restart DSH Desktop to load the restored state"
+  fi
+  exit 0
+fi
+
+# ── semver helpers (via app's node) ────────────────────────────────────────
+read -r -d '' SEMVER_CMP_JS <<'JS' || true
+const parse = (v) => {
+  const clean = String(v || '').trim().replace(/^v/, '').split('+')[0];
+  const dash = clean.indexOf('-');
+  const core = (dash >= 0 ? clean.slice(0, dash) : clean).split('.').map(n => parseInt(n, 10) || 0);
+  const pre = dash >= 0 ? clean.slice(dash + 1).split('.') : [];
+  return { major: core[0] || 0, minor: core[1] || 0, patch: core[2] || 0, pre };
+};
+const cmp = (a, b) => {
+  const pa = parse(a), pb = parse(b);
+  for (const k of ['major', 'minor', 'patch']) {
+    if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1;
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa.pre[i], y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+    if (xn && yn) {
+      const xi = parseInt(x, 10), yi = parseInt(y, 10);
+      if (xi !== yi) return xi < yi ? -1 : 1;
+    } else if (xn !== yn) {
+      return xn ? -1 : 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+};
+process.stdout.write(String(cmp(process.argv[1], process.argv[2])));
+JS
+
+semver_cmp() { "$NODE" -e "$SEMVER_CMP_JS" "$1" "$2"; }
+semver_maj() { printf '%s' "${1%%[-+]*}" | cut -d. -f1; }
+
+# ── host info ──────────────────────────────────────────────────────────────
+HOST_DSH_VERSION=""
+HOST_NODE_VERSION="$("$NODE" --version | sed 's/^v//')"
+if [[ -f "$APP/$APP_INFO_PLIST_REL" ]]; then
+  HOST_DSH_VERSION="$(defaults read "$APP/$APP_INFO_PLIST_REL" CFBundleShortVersionString 2>/dev/null || true)"
+fi
+if [[ -z "$HOST_DSH_VERSION" && -f "$APP/$RUNTIME_JSON_REL" ]]; then
+  HOST_DSH_VERSION="$("$NODE" -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).desktopVersion||""))}catch{}' "$APP/$RUNTIME_JSON_REL")"
+fi
+
+step "DSH update — profile: $PROFILE_DIR"
+[[ -n "$HOST_DSH_VERSION" ]] && info "host runtime: dsh-desktop $HOST_DSH_VERSION, node $HOST_NODE_VERSION"
+
+# ── 1. check dsh-desktop ──────────────────────────────────────────────────
+step "checking dsh-desktop & dsh"
+DESKTOP_UPDATE=0
+DESKTOP_LOCAL="$HOST_DSH_VERSION"
+DESKTOP_REMOTE=""
+DESKTOP_URL=""
+DESKTOP_SHA512=""
+DESKTOP_CHANNEL="latest"
+
+if [[ ${#ONLY[@]} -gt 0 ]]; then
+  printf '  %s–%s %-42s skipped (--only)\n' "$C_DIM" "$C_RST" "dsh-desktop"
+elif [[ -f "$APP/$APP_UPDATE_YML_REL" ]]; then
+  read -r -d '' PARSE_APP_UPDATE_JS <<'JS' || true
+const fs = require('fs');
+const text = fs.readFileSync(process.argv[1], 'utf8');
+const get = (k) => {
+  const m = text.match(new RegExp('^' + k + ':\\s*(.+)$', 'm'));
+  return m ? m[1].trim().replace(/^['"]|['"]$/g, '') : '';
+};
+process.stdout.write(JSON.stringify({ url: get('url'), channel: get('channel') || 'latest' }));
+JS
+  AU_JSON="$("$NODE" -e "$PARSE_APP_UPDATE_JS" "$APP/$APP_UPDATE_YML_REL")"
+  FEED_BASE="$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).url)' "$AU_JSON")"
+  DESKTOP_CHANNEL="$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).channel)' "$AU_JSON")"
+  FEED_URL="${FEED_BASE%/}/${DESKTOP_CHANNEL}-mac.yml"
+
+  FEED_YML="$(curl -fsSL --max-time 15 "$FEED_URL" 2>/dev/null || true)"
+  if [[ -z "$FEED_YML" ]]; then
+    warn "dsh-desktop: feed lookup failed ($FEED_URL) — skipping"
+  else
+    read -r -d '' PARSE_FEED_JS <<'JS' || true
+const text = require('fs').readFileSync(0, 'utf8');
+const lines = text.split(/\r?\n/);
+function readScalar(idx) {
+  const line = lines[idx];
+  const m = line.match(/^(\s*(?:-\s+)?)([A-Za-z0-9_]+):\s*(.*)$/);
+  if (!m) return null;
+  const indent = m[1].length;
+  const key = m[2];
+  let val = m[3].trim();
+  if (val === '>-' || val === '|-' || val === '>' || val === '|') {
+    const parts = [];
+    for (let j = idx + 1; j < lines.length; j++) {
+      const l = lines[j];
+      if (!l.trim()) continue;
+      const li = l.match(/^(\s*)/)[1].length;
+      if (li <= indent) break;
+      parts.push(l.trim());
+    }
+    val = parts.join('');
+  } else {
+    val = val.replace(/^['"]|['"]$/g, '');
+  }
+  return { indent, key, val };
+}
+let version = '', path = '', sha512 = '', fileUrl = '', fileSha512 = '';
+for (let i = 0; i < lines.length; i++) {
+  const r = readScalar(i);
+  if (!r) continue;
+  if (r.indent === 0 && r.key === 'version') version = r.val;
+  else if (r.indent === 0 && r.key === 'path') path = r.val;
+  else if (r.indent === 0 && r.key === 'sha512') sha512 = r.val;
+  else if (!fileUrl && r.key === 'url') fileUrl = r.val;
+  else if (!fileSha512 && r.key === 'sha512') fileSha512 = r.val;
+}
+let dlUrl = fileUrl || path;
+if (dlUrl && !/^https?:\/\//.test(dlUrl)) {
+  const base = process.argv[1].replace(/\/+$/, '');
+  dlUrl = base + '/' + dlUrl.replace(/^\/+/, '');
+}
+process.stdout.write(JSON.stringify({ version, url: dlUrl, sha512: sha512 || fileSha512 }));
+JS
+    FEED_JSON="$(printf '%s' "$FEED_YML" | "$NODE" -e "$PARSE_FEED_JS" "$FEED_BASE")"
+    DESKTOP_REMOTE="$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).version)' "$FEED_JSON")"
+    DESKTOP_URL="$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).url)' "$FEED_JSON")"
+    DESKTOP_SHA512="$("$NODE" -e 'process.stdout.write(JSON.parse(process.argv[1]).sha512)' "$FEED_JSON")"
+
+    if [[ -z "$DESKTOP_REMOTE" || -z "$DESKTOP_URL" ]]; then
+      warn "dsh-desktop: could not parse feed metadata — skipping"
+    elif [[ "$(semver_cmp "$DESKTOP_LOCAL" "$DESKTOP_REMOTE")" -lt 0 ]]; then
+      ma="$(semver_maj "$DESKTOP_LOCAL")"; mb="$(semver_maj "$DESKTOP_REMOTE")"
+      if [[ "$ma" != "$mb" && "$ALLOW_MAJOR" != 1 ]]; then
+        printf '  %s–%s %-42s %s → %s (major jump, needs --major)\n' "$C_DIM" "$C_RST" "dsh-desktop" "$DESKTOP_LOCAL" "$DESKTOP_REMOTE"
+      else
+        printf '  %s↑%s %-42s %s → %s\n' "$C_YEL" "$C_RST" "dsh-desktop" "$DESKTOP_LOCAL" "$DESKTOP_REMOTE"
+        DESKTOP_UPDATE=1
+      fi
+    else
+      printf '  %s✓%s %-42s %s\n' "$C_GRN" "$C_RST" "dsh-desktop" "$DESKTOP_LOCAL (current)"
+    fi
+  fi
+else
+  warn "dsh-desktop: app-update.yml not found — skipping"
+fi
+
+# ── 2. check dsh CLI ──────────────────────────────────────────────────────
+DSH_UPDATE=0
+DSH_MODE="none"
+DSH_LOCAL=""
+DSH_REMOTE=""
+DSH_BIN="$(command -v dsh 2>/dev/null || true)"
+
+is_bundled_dsh=0
+if [[ -n "$DSH_BIN" ]]; then
+  resolved_dsh="$("$NODE" -e 'try{process.stdout.write(require("fs").realpathSync(process.argv[1]))}catch{}' "$DSH_BIN" 2>/dev/null || true)"
+  if [[ "$resolved_dsh" == "$APP/"* ]]; then
+    is_bundled_dsh=1
+  fi
+fi
+
+if [[ ${#ONLY[@]} -gt 0 ]]; then
+  printf '  %s–%s %-42s skipped (--only)\n' "$C_DIM" "$C_RST" "dsh"
+elif [[ "$is_bundled_dsh" == 1 || ( -z "$DSH_BIN" && -x "$APP/$BUNDLED_DSH_REL" ) ]]; then
+  DSH_MODE="bundled"
+  DSH_LOCAL="$DESKTOP_LOCAL"
+  if [[ -z "$DSH_LOCAL" && -x "$APP/$BUNDLED_DSH_REL" ]]; then
+    DSH_LOCAL="$("$APP/$BUNDLED_DSH_REL" --version 2>/dev/null || true)"
+  fi
+  if [[ "$DESKTOP_UPDATE" == 1 ]]; then
+    printf '  %s↑%s %-42s %s → %s (with dsh-desktop)\n' "$C_YEL" "$C_RST" "dsh (bundled)" "${DSH_LOCAL:-unknown}" "$DESKTOP_REMOTE"
+  else
+    printf '  %s✓%s %-42s %s\n' "$C_GRN" "$C_RST" "dsh (bundled)" "${DSH_LOCAL:-unknown} (current)"
+  fi
+elif [[ -n "$DSH_BIN" ]] || ( command -v npm >/dev/null 2>&1 && npm ls -g @deepseek-ai/dsh --depth=0 >/dev/null 2>&1 ); then
+  DSH_MODE="standalone"
+  if command -v npm >/dev/null 2>&1; then
+    DSH_LOCAL="$(npm ls -g @deepseek-ai/dsh --depth=0 --json 2>/dev/null | "$NODE" -e '
+      try {
+        const d = JSON.parse(require("fs").readFileSync(0,"utf8"));
+        process.stdout.write((d.dependencies && d.dependencies["@deepseek-ai/dsh"] && d.dependencies["@deepseek-ai/dsh"].version) || "");
+      } catch {}
+    ' || true)"
+  fi
+  if [[ -z "$DSH_LOCAL" && -n "$DSH_BIN" ]]; then
+    DSH_LOCAL="$("$DSH_BIN" --version 2>/dev/null | head -1 || true)"
+  fi
+
+  tags_json="$(npm view @deepseek-ai/dsh dist-tags --json 2>/dev/null || true)"
+  if [[ -n "$tags_json" ]]; then
+    DSH_REMOTE="$("$NODE" -e '
+      const tags = JSON.parse(process.argv[1]);
+      const ch = process.argv[2];
+      const local = process.argv[3];
+      const useNext = ch === "nightly" || /-/.test(local);
+      process.stdout.write((useNext && tags.next) ? tags.next : (tags.latest || ""));
+    ' "$tags_json" "$DESKTOP_CHANNEL" "$DSH_LOCAL" 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$DSH_REMOTE" ]]; then
+    warn "dsh (@deepseek-ai/dsh): registry lookup failed — skipping"
+  elif [[ -z "$DSH_LOCAL" ]]; then
+    warn "dsh: could not determine local version — skipping"
+  elif [[ "$(semver_cmp "$DSH_LOCAL" "$DSH_REMOTE")" -lt 0 ]]; then
+    ma="$(semver_maj "$DSH_LOCAL")"; mb="$(semver_maj "$DSH_REMOTE")"
+    if [[ "$ma" != "$mb" && "$ALLOW_MAJOR" != 1 ]]; then
+      printf '  %s–%s %-42s %s → %s (major jump, needs --major)\n' "$C_DIM" "$C_RST" "dsh (@deepseek-ai/dsh)" "$DSH_LOCAL" "$DSH_REMOTE"
+    else
+      printf '  %s↑%s %-42s %s → %s\n' "$C_YEL" "$C_RST" "dsh (@deepseek-ai/dsh)" "$DSH_LOCAL" "$DSH_REMOTE"
+      DSH_UPDATE=1
+    fi
+  else
+    printf '  %s✓%s %-42s %s\n' "$C_GRN" "$C_RST" "dsh (@deepseek-ai/dsh)" "$DSH_LOCAL (current)"
+  fi
+else
+  printf '  %s–%s %-42s not installed\n' "$C_DIM" "$C_RST" "dsh"
+fi
+
+# ── 3. what is installed, and which of it are plugins ──────────────────────
+read -r -d '' INVENTORY_JS <<'JS' || true
+const fs = require('fs');
+const dir = process.argv[1];
+const pkg = JSON.parse(fs.readFileSync(dir + '/package.json', 'utf8'));
+const deps = { ...(pkg.dependencies || {}) };
+const bundles = new Set((pkg.dsh && pkg.dsh.profile && pkg.dsh.profile.bundles) || []);
+const rows = [];
+for (const name of Object.keys(deps)) {
+  let manifest = null;
+  try { manifest = JSON.parse(fs.readFileSync(dir + '/node_modules/' + name + '/package.json', 'utf8')); } catch {}
+  const isPlugin = bundles.has(name) || Boolean(manifest && manifest.dsh && (manifest.dsh.bundle || manifest.dsh.client));
+  rows.push({
+    name,
+    declared: deps[name],
+    installed: manifest ? manifest.version : null,
+    isPlugin,
+    nodeEngine: (manifest && manifest.engines && manifest.engines.node) || null,
+    dshEngine: (manifest && manifest.engines && manifest.engines.dsh) || null,
+  });
+}
+process.stdout.write(JSON.stringify(rows));
+JS
+
+INVENTORY="$(NODE_PATH= "$NODE" -e "$INVENTORY_JS" "$PROFILE_DIR")" || die "could not read the profile inventory"
+
+read -r -d '' RESOLVE_JS <<'JS' || true
+const rows = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const names = rows.filter(r => r.isPlugin).map(r => r.name);
+const out = [];
+for (const name of names) {
+  const r = rows.find(x => x.name === name);
+  out.push({ name, installed: r.installed, declared: r.declared });
+}
+process.stdout.write(JSON.stringify(out));
+JS
+
+PLUGIN_NAMES="$("$NODE" -e "$RESOLVE_JS" <<<"$INVENTORY")" || die "could not enumerate plugins"
+
+# macOS ships bash 3.2, which has no mapfile/readarray — read the list in a loop.
+PLUGINS=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && PLUGINS+=("$line")
+done < <(printf '%s' "$PLUGIN_NAMES" | "$NODE" -e 'const a=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const r of a)console.log(r.name)')
+
+if [[ ${#ONLY[@]} -gt 0 ]]; then
+  filtered=()
+  for want in "${ONLY[@]+"${ONLY[@]}"}"; do
+    found=0
+    for p in "${PLUGINS[@]+"${PLUGINS[@]}"}"; do [[ "$p" == "$want" ]] && found=1; done
+    [[ "$found" == 1 ]] || die "not a plugin in this profile: $want"
+    filtered+=("$want")
+  done
+  PLUGINS=("${filtered[@]+"${filtered[@]}"}")
+fi
+
+[[ ${#PLUGINS[@]} -gt 0 ]] || die "no plugins found in $PROFILE_DIR"
+
+step "checking ${#PLUGINS[@]} plugins against the registry"
+PLAN=()          # name<TAB>installed<TAB>latest
+for name in "${PLUGINS[@]+"${PLUGINS[@]}"}"; do
+  installed="$(printf '%s' "$INVENTORY" | "$NODE" -e '
+    const rows=JSON.parse(require("fs").readFileSync(0,"utf8"));
+    const r=rows.find(x=>x.name===process.argv[1]);
+    process.stdout.write(r&&r.installed?r.installed:"");
+  ' "$name")"
+  latest="$(npm view "$name" version 2>/dev/null || true)"
+  if [[ -z "$latest" ]]; then
+    warn "$name: registry lookup failed — skipping"
+    continue
+  fi
+  if [[ -z "$installed" ]]; then
+    warn "$name: not installed on disk — skipping"
+    continue
+  fi
+  if [[ "$installed" == "$latest" ]]; then
+    printf '  %s✓%s %-42s %s\n' "$C_GRN" "$C_RST" "$name" "$installed (current)"
+    continue
+  fi
+  ma="$(semver_maj "$installed")"; mb="$(semver_maj "$latest")"
+  if [[ "$ma" != "$mb" && "$ALLOW_MAJOR" != 1 ]]; then
+    printf '  %s–%s %-42s %s → %s (major jump, needs --major)\n' "$C_DIM" "$C_RST" "$name" "$installed" "$latest"
+    continue
+  fi
+  printf '  %s↑%s %-42s %s → %s\n' "$C_YEL" "$C_RST" "$name" "$installed" "$latest"
+  PLAN+=("$name"$'\t'"$installed"$'\t'"$latest")
+done
+
+if [[ "$DESKTOP_UPDATE" == 0 && "$DSH_UPDATE" == 0 && ${#PLAN[@]} -eq 0 ]]; then
+  ok "everything is already current"
+else
+  info "pending: desktop=$DESKTOP_UPDATE, dsh=$DSH_UPDATE, plugins=${#PLAN[@]}"
+fi
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  step "dry run — nothing was changed"
+  exit 0
+fi
+
+# If nothing needs updating and supply-chain policy already passes, exit cleanly
+# without quitting the running app or creating an empty backup.
+if [[ "$DESKTOP_UPDATE" == 0 && "$DSH_UPDATE" == 0 && ${#PLAN[@]} -eq 0 ]]; then
+  if pnpm_run install --frozen-lockfile >/dev/null 2>&1; then
+    ok "supply-chain policy is healthy — no restart needed"
+    exit 0
+  fi
+  info "lockfile fails the supply-chain policy — proceeding to resync"
+fi
+
+# ── app state & keep-running check ─────────────────────────────────────────
+APP_RUNNING=0
+pgrep -f "MacOS/$APP_NAME" >/dev/null 2>&1 && APP_RUNNING=1
+
+if [[ "$APP_RUNNING" == 1 && "$QUIT_APP" == 0 ]]; then
+  warn "DSH Desktop is running and --keep-running was given."
+  if [[ "$DESKTOP_UPDATE" == 1 ]]; then
+    warn "skipping dsh-desktop update while app is running"
+    DESKTOP_UPDATE=0
+  fi
+  warn "any plugin bundle with live fibers will refuse to be replaced (bundle-in-use)."
+fi
+
+# ── backup before anything is touched ──────────────────────────────────────
+BACKUP="$BACKUP_ROOT/dsh-update-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP"
+for f in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
+  [[ -f "$f" ]] && cp "$f" "$BACKUP/"
+done
+printf '%s\n' "${PLUGINS[@]+"${PLUGINS[@]}"}" > "$BACKUP/plugins.txt"
+[[ "$DSH_UPDATE" == 1 && -n "$DSH_LOCAL" ]] && printf '%s\n' "$DSH_LOCAL" > "$BACKUP/dsh-version.txt"
+ok "backup: $BACKUP"
+
+TMP_WORK=""
+cleanup_tmp() {
+  [[ -n "$TMP_WORK" && -d "$TMP_WORK" ]] && rm -rf "$TMP_WORK" || true
+}
+trap cleanup_tmp EXIT
+
+restore_and_die() {
+  if [[ -d "$BACKUP/$APP_NAME.app" ]]; then
+    rm -rf "$APP"
+    mv "$BACKUP/$APP_NAME.app" "$APP" || ditto "$BACKUP/$APP_NAME.app" "$APP"
+    NODE="$APP/$NODE_REL"
+    PNPM="$APP/$PNPM_REL"
+    warn "restored $APP_NAME.app from $BACKUP"
+  fi
+  if [[ -f "$BACKUP/dsh-version.txt" ]]; then
+    local old_dsh
+    old_dsh="$(cat "$BACKUP/dsh-version.txt")"
+    if [[ -n "$old_dsh" ]] && command -v npm >/dev/null 2>&1; then
+      npm install -g "@deepseek-ai/dsh@$old_dsh" >/dev/null 2>&1 || true
+    fi
+  fi
+  for f in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
+    [[ -f "$BACKUP/$f" ]] && cp "$BACKUP/$f" "$PROFILE_DIR/$f"
+  done
+  warn "profile restored from $BACKUP"
+  if [[ "$APP_RUNNING" == 1 && "$RELAUNCH" == 1 ]]; then
+    info "relaunching DSH Desktop on the restored state"
+    open -a "$APP_NAME" || true
+  fi
+  die "$*"
+}
+
+# ── quit the app once ──────────────────────────────────────────────────────
+if [[ "$APP_RUNNING" == 1 && "$QUIT_APP" == 1 ]]; then
+  quit_app || restore_and_die "could not stop DSH Desktop"
+elif [[ "$APP_RUNNING" == 0 ]]; then
+  info "DSH Desktop is not running"
+fi
+
+# ── update dsh-desktop ─────────────────────────────────────────────────────
+DESKTOP_UPDATED=0
+if [[ "$DESKTOP_UPDATE" == 1 ]]; then
+  step "updating dsh-desktop ($DESKTOP_LOCAL → $DESKTOP_REMOTE)"
+  TMP_WORK="$(mktemp -d)"
+  ZIP_PATH="$TMP_WORK/desktop-update.zip"
+  EXTRACT_DIR="$TMP_WORK/extracted"
+
+  info "downloading $DESKTOP_URL"
+  if [[ -t 1 ]]; then
+    curl -fL --progress-bar -o "$ZIP_PATH" "$DESKTOP_URL" || restore_and_die "failed to download dsh-desktop update"
+  else
+    curl -fsSL -o "$ZIP_PATH" "$DESKTOP_URL" || restore_and_die "failed to download dsh-desktop update"
+  fi
+
+  if [[ -n "$DESKTOP_SHA512" ]]; then
+    info "verifying sha512 checksum"
+    actual_sha512="$("$NODE" -e '
+      const fs = require("fs"), crypto = require("crypto");
+      const h = crypto.createHash("sha512");
+      const s = fs.createReadStream(process.argv[1]);
+      s.on("data", c => h.update(c));
+      s.on("end", () => process.stdout.write(h.digest("base64")));
+    ' "$ZIP_PATH")"
+    [[ "$actual_sha512" == "$DESKTOP_SHA512" ]] || restore_and_die "sha512 mismatch for downloaded dsh-desktop archive"
+    ok "checksum verified"
+  fi
+
+  info "extracting archive"
+  mkdir -p "$EXTRACT_DIR"
+  ditto -xk "$ZIP_PATH" "$EXTRACT_DIR" || restore_and_die "failed to extract dsh-desktop archive"
+
+  NEW_APP="$(find "$EXTRACT_DIR" -maxdepth 2 -name "$APP_NAME.app" -type d | head -1 || true)"
+  [[ -n "$NEW_APP" && -d "$NEW_APP" ]] || restore_and_die "could not find $APP_NAME.app in downloaded archive"
+
+  info "backing up current $APP_NAME.app and installing $DESKTOP_REMOTE"
+  mv "$APP" "$BACKUP/$APP_NAME.app" || restore_and_die "failed to back up $APP"
+  mv "$NEW_APP" "$APP" || restore_and_die "failed to install new $APP_NAME.app"
+  xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+
+  # Rebind toolchain to the newly installed app bundle.
+  NODE="$APP/$NODE_REL"
+  PNPM="$APP/$PNPM_REL"
+  [[ -x "$NODE" ]] || restore_and_die "new app bundle is missing node at $NODE"
+  [[ -f "$PNPM" ]] || restore_and_die "new app bundle is missing pnpm at $PNPM"
+
+  installed_desktop_ver="$(defaults read "$APP/$APP_INFO_PLIST_REL" CFBundleShortVersionString 2>/dev/null || true)"
+  [[ "$installed_desktop_ver" == "$DESKTOP_REMOTE" ]] \
+    || restore_and_die "dsh-desktop version mismatch after install (wanted $DESKTOP_REMOTE, found ${installed_desktop_ver:-unknown})"
+
+  DESKTOP_UPDATED=1
+  ok "installed dsh-desktop $DESKTOP_REMOTE"
+fi
+
+# ── update standalone dsh CLI ──────────────────────────────────────────────
+DSH_UPDATED=0
+if [[ "$DSH_UPDATE" == 1 ]]; then
+  step "updating dsh ($DSH_LOCAL → $DSH_REMOTE)"
+  set +e
+  DSH_OUT="$(npm install -g "@deepseek-ai/dsh@$DSH_REMOTE" 2>&1)"
+  DSH_RC=$?
+  set -e
+  printf '%s\n' "$DSH_OUT" | sed 's/^/    /'
+  [[ $DSH_RC -eq 0 ]] || restore_and_die "npm could not update @deepseek-ai/dsh"
+  DSH_UPDATED=1
+  ok "installed @deepseek-ai/dsh@$DSH_REMOTE"
+fi
+
+# ── update plugins ─────────────────────────────────────────────────────────
+if [[ ${#PLAN[@]} -gt 0 ]]; then
+  step "installing ${#PLAN[@]} plugin update(s)"
+  ADD_ARGS=()
+  for row in "${PLAN[@]+"${PLAN[@]}"}"; do
+    IFS=$'\t' read -r name installed latest <<<"$row"
+    ADD_ARGS+=("$name@$latest")
+  done
+
+  set +e
+  INSTALL_OUT="$(pnpm_run add "${ADD_ARGS[@]+"${ADD_ARGS[@]}"}" --config.minimumReleaseAge=0 2>&1)"
+  INSTALL_RC=$?
+  set -e
+  printf '%s\n' "$INSTALL_OUT" | sed 's/^/    /'
+
+  if [[ $INSTALL_RC -ne 0 ]]; then
+    restore_and_die "pnpm could not install the plugin updates"
+  fi
+
+  MISMATCH=()
+  for row in "${PLAN[@]+"${PLAN[@]}"}"; do
+    IFS=$'\t' read -r name installed latest <<<"$row"
+    now="$("$NODE" -p "try{require('$PROFILE_DIR/node_modules/$name/package.json').version}catch(e){''}" 2>/dev/null || true)"
+    [[ "$now" == "$latest" ]] || MISMATCH+=("$name (wanted $latest, found ${now:-absent})")
+  done
+  if [[ ${#MISMATCH[@]} -gt 0 ]]; then
+    printf '    %s\n' "${MISMATCH[@]+"${MISMATCH[@]}"}" >&2
+    restore_and_die "some plugins did not reach the requested version"
+  fi
+  ok "installed ${#PLAN[@]} plugin update(s)"
+fi
+
+# ── keep the supply-chain policy in sync ───────────────────────────────────
+step "checking the supply-chain policy"
+
+read -r -d '' MERGE_JS <<'JS' || true
+const fs = require('fs');
+const dir = process.argv[1];
+const KEY = 'minimumReleaseAgeExclude';
+const ypath = dir + '/pnpm-workspace.yaml';
+const lines = fs.existsSync(ypath) ? fs.readFileSync(ypath, 'utf8').split('\n') : [];
+
+const start = lines.findIndex(l => l.startsWith(KEY + ':'));
+let head = lines, body = [];
+if (start >= 0) {
+  let end = start + 1;
+  while (end < lines.length && /^(\s|$)/.test(lines[end])) end++;
+  body = lines.slice(start + 1, end)
+    .filter(l => /^\s*-\s/.test(l))
+    .map(l => l.replace(/^\s*-\s*/, '').replace(/^["']|["']$/g, ''));
+  head = [...lines.slice(0, start), ...lines.slice(end)];
+}
+
+const pins = new Map();
+for (const raw of body) {
+  const at = raw.lastIndexOf('@');
+  if (at <= 0) continue;
+  pins.set(raw.slice(0, at), raw.slice(at + 1).split('||').map(v => v.trim()).filter(Boolean));
+}
+
+const pkg = JSON.parse(fs.readFileSync(dir + '/package.json', 'utf8'));
+const roots = new Set([...Object.keys(pkg.dependencies || {}), ...Object.keys(pkg.devDependencies || {})]);
+for (const name of roots) {
+  let manifest = null;
+  try { manifest = JSON.parse(fs.readFileSync(dir + '/node_modules/' + name + '/package.json', 'utf8')); } catch { continue; }
+  const versions = pins.get(name) ?? [];
+  if (!versions.includes(manifest.version)) versions.push(manifest.version);
+  pins.set(name, versions);
+  for (const dep of Object.keys(manifest.dependencies || {})) {
+    try {
+      const d = JSON.parse(fs.readFileSync(dir + '/node_modules/' + name + '/node_modules/' + dep + '/package.json', 'utf8'));
+      const vs = pins.get(dep) ?? [];
+      if (!vs.includes(d.version)) vs.push(d.version);
+      pins.set(dep, vs);
+    } catch {}
+  }
+}
+
+const quote = s => /^[A-Za-z0-9._/-][A-Za-z0-9@._/-]*$/.test(s) ? s : "'" + s + "'";
+const rendered = [...pins.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+  .map(([name, vs]) => '  - ' + quote(name + '@' + vs.join(' || ')));
+const out = [...head];
+while (out.length && out[out.length - 1].trim() === '') out.pop();
+out.push(KEY + ':', ...rendered, '');
+const next = out.join('\n');
+if (next !== lines.join('\n')) { fs.writeFileSync(ypath, next); process.stdout.write('changed'); }
+JS
+
+if ! pnpm_run install --frozen-lockfile >/dev/null 2>&1; then
+  info "lockfile fails the policy — resyncing minimumReleaseAgeExclude"
+  merged="$("$NODE" -e "$MERGE_JS" "$PROFILE_DIR")" || true
+  [[ "$merged" == changed ]] && info "rewrote pnpm-workspace.yaml"
+
+  if pnpm_run install --frozen-lockfile >/dev/null 2>&1; then
+    ok "lockfile passes the supply-chain policy after resync"
+  else
+    warn "the lockfile still fails the supply-chain policy:"
+    pnpm_run install --frozen-lockfile 2>&1 | grep -E 'ERR_PNPM|was published' | sed 's/^/    /' || true
+    warn "in-app plugin operations may keep refusing until this is resolved"
+  fi
+else
+  ok "lockfile passes the supply-chain policy"
+fi
+
+# ── post-install sanity: the new builds must still load ────────────────────
+step "verifying the installed plugins load"
+
+read -r -d '' VERIFY_JS <<'JS' || true
+const fs = require('fs');
+const path = require('path');
+const root = process.argv[1];
+const names = require('fs').readFileSync(0, 'utf8').split('\n').filter(Boolean);
+const problems = [];
+for (const name of names) {
+  const dir = path.join(root, 'node_modules', name);
+  let j;
+  try { j = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); }
+  catch { problems.push(name + ': not installed'); continue; }
+
+  const uncond = v => typeof v === 'string' ? v : (v && (v.default ?? v.import ?? v.require));
+  const main = uncond(j.exports) || (j.exports && uncond(j.exports['.'])) || j.main || 'index.js';
+  if (!fs.existsSync(path.join(dir, main))) problems.push(name + ': entry ' + main + ' missing');
+
+  const clientRel = j.exports && j.exports['./client'] ? uncond(j.exports['./client']) : null;
+  if (j.dsh && j.dsh.client) {
+    if (!clientRel) problems.push(name + ': declares dsh.client but exports no ./client');
+    else if (!fs.existsSync(path.join(dir, clientRel))) problems.push(name + ': client bundle ' + clientRel + ' missing');
+  }
+
+  const patch = j.dsh && j.dsh.bundle && j.dsh.bundle.patch;
+  if (patch && !fs.existsSync(path.join(dir, patch))) problems.push(name + ': patch ' + patch + ' missing');
+
+  if (!(j.dsh && (j.dsh.bundle || j.dsh.client))) {
+    problems.push(name + ': manifest no longer declares dsh.bundle/dsh.client');
+  }
+}
+process.stdout.write(problems.join('\n'));
+JS
+
+PROBLEMS="$(printf '%s\n' "${PLUGINS[@]+"${PLUGINS[@]}"}" | "$NODE" -e "$VERIFY_JS" "$PROFILE_DIR" 2>/dev/null || true)"
+
+if [[ -n "$PROBLEMS" ]]; then
+  printf '    %s\n' "$PROBLEMS" | sed 's/^/    /' >&2
+  warn "the installed tree looks wrong — run: dsh-update --rollback"
+else
+  ok "all plugins present, with client bundles and patches intact"
+fi
+
+# ── prune older backups, keeping only this run's pre-run backup ────────────
+pruned=0
+while IFS= read -r -d '' entry; do
+  if [[ "$entry" != "$BACKUP" ]]; then
+    rm -rf "$entry"
+    pruned=$((pruned + 1))
+  fi
+done < <(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+[[ $pruned -gt 0 ]] && ok "cleaned $pruned older backup(s) (kept $(basename "$BACKUP"))"
+
+# ── summary ────────────────────────────────────────────────────────────────
+step "summary"
+any_updated=0
+if [[ "$DESKTOP_UPDATED" == 1 ]]; then
+  printf '  %s✓%s %-42s %s → %s\n' "$C_GRN" "$C_RST" "dsh-desktop" "$DESKTOP_LOCAL" "$DESKTOP_REMOTE"
+  [[ "$DSH_MODE" == "bundled" ]] && printf '  %s✓%s %-42s %s → %s (bundled)\n' "$C_GRN" "$C_RST" "dsh" "${DSH_LOCAL:-unknown}" "$DESKTOP_REMOTE"
+  any_updated=1
+fi
+if [[ "$DSH_UPDATED" == 1 ]]; then
+  printf '  %s✓%s %-42s %s → %s\n' "$C_GRN" "$C_RST" "dsh (@deepseek-ai/dsh)" "$DSH_LOCAL" "$DSH_REMOTE"
+  any_updated=1
+fi
+if [[ ${#PLAN[@]} -gt 0 ]]; then
+  for row in "${PLAN[@]+"${PLAN[@]}"}"; do
+    IFS=$'\t' read -r name installed latest <<<"$row"
+    printf '  %s✓%s %-42s %s → %s\n' "$C_GRN" "$C_RST" "$name" "$installed" "$latest"
+  done
+  any_updated=1
+fi
+if [[ "$any_updated" == 0 ]]; then
+  printf '  %s✓%s nothing needed updating\n' "$C_GRN" "$C_RST"
+fi
+printf '  %sbackup: %s%s\n' "$C_DIM" "$BACKUP" "$C_RST"
+
+# ── relaunch once ──────────────────────────────────────────────────────────
+if [[ "$RELAUNCH" == 1 ]]; then
+  step "relaunching DSH Desktop"
+  open -a "$APP_NAME"
+  ok "done"
+elif [[ "$APP_RUNNING" == 1 && "$QUIT_APP" == 1 ]]; then
+  ok "done — DSH Desktop was quit; open it when you are ready"
+else
+  ok "done — DSH Desktop was not running; open it when you are ready"
+fi

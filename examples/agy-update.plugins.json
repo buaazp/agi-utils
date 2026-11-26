@@ -1,0 +1,34 @@
+{
+  "$comment": "复制到 ~/.gemini/agy-update.plugins.json（或运行 agy-update --init-plugins-config 自动生成）",
+  "overrides": {
+    "agy-cli-unlock": { "enabled": "auto" },
+    "cv-enhance": { "enabled": "auto" },
+    "codex-theme": { "enabled": "auto" }
+  },
+  "plugins": [
+    {
+      "id": "example-custom-plugin",
+      "name": "示例自定义插件（默认禁用）",
+      "enabled": false,
+      "platforms": ["darwin", "win32"],
+      "stage": "asar-patch",
+      "order": 50,
+      "dependsOn": ["agy-kit"],
+      "dir": "~/develop/workspace/example-custom-plugin",
+      "repoUrl": "",
+      "autoClone": false,
+      "affects": ["app.asar"],
+      "detect": {
+        "asarMarkers": [{ "file": "dist/utils.js", "regex": "EXAMPLE_MARKER" }],
+        "stateFiles": [],
+        "cdpExpr": ""
+      },
+      "commands": {
+        "build": "",
+        "install": "node cli.js install",
+        "live": "node cli.js live",
+        "verify": "node cli.js status"
+      }
+    }
+  ]
+}

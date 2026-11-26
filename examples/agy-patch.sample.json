@@ -1,0 +1,22 @@
+{
+  "id": "my-antigravity-plugin",
+  "name": "My Antigravity Plugin",
+  "stage": "asar-patch",
+  "order": 40,
+  "dependsOn": ["agy-kit"],
+  "platforms": ["darwin", "win32"],
+  "affects": ["app.asar"],
+  "detect": {
+    "asarMarkers": [
+      { "file": "dist/utils.js", "regex": "MY_PLUGIN_MARKER" }
+    ],
+    "stateFiles": ["~/.gemini/my-antigravity-plugin/state.json"],
+    "cdpExpr": "Boolean(window.__MyAntigravityPlugin)"
+  },
+  "commands": {
+    "build": "npm run build",
+    "install": "node cli.js install",
+    "live": "node cli.js live",
+    "verify": "node cli.js status"
+  }
+}

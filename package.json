@@ -1,0 +1,19 @@
+{
+  "name": "agi-utils",
+  "version": "1.0.0",
+  "description": "Personal utility & automation toolkit for the AI Agent era (Antigravity, DeepSeek Harness, etc.).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/buaazp/agi-utils.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "check": "node --check tools/agy-update/agy-update && bash -n tools/dsh-update/dsh-update && bash -n scripts/install.sh && bash -n scripts/uninstall.sh",
+    "test": "npm run check && node --test tools/*/test/*.test.js",
+    "install:links": "bash scripts/install.sh",
+    "uninstall:links": "bash scripts/uninstall.sh"
+  }
+}
